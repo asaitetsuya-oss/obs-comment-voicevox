@@ -13,6 +13,7 @@ import queue
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -37,6 +38,13 @@ try:
     import sounddevice as sd
 except (ImportError, OSError):
     MISSING.append("sounddevice")
+
+
+def install_command():
+    """OBS が使っている Python に入れるための PowerShell コマンド。"""
+    exe = os.path.join(sys.exec_prefix, "python.exe")
+    python = f'& "{exe}"' if os.path.isfile(exe) else "python"
+    return f"{python} -m pip install {' '.join(MISSING)}"
 
 
 # ─── 設定の定義 ───────────────────────────────────────────────────────────────
@@ -743,7 +751,8 @@ def script_description():
             "VOICEVOX エンジンは自動で起動・終了します。")
     if MISSING:
         text += ("\n\n【動作に必要なライブラリがありません】\n"
-                 f"python -m pip install {' '.join(MISSING)}")
+                 "PowerShell で次を実行し、OBS を再起動してください。\n"
+                 f"{install_command()}")
     return text
 
 
@@ -818,6 +827,9 @@ def script_properties():
 
 def on_refresh(props, _prop):
     global speakers
+    if MISSING:
+        log("設定", "先にライブラリを入れてください:\n" + install_command())
+        return False
     try:
         speakers = fetch_speakers(Engine.url())
     except Exception as e:
@@ -828,7 +840,9 @@ def on_refresh(props, _prop):
 
 
 def on_test(_props, _prop):
-    if session:
+    if MISSING:
+        log("設定", "先にライブラリを入れてください:\n" + install_command())
+    elif session:
         session.say(build_comment(cfg, "テスト", [("text", "コメントの読み上げテストです")]))
     return False
 
@@ -837,7 +851,8 @@ def script_load(settings):
     global session
     script_update(settings)
     if MISSING:
-        log("起動", f"ライブラリがありません: python -m pip install {' '.join(MISSING)}")
+        log("起動", "ライブラリがありません。PowerShell で次を実行し、OBS を再起動してください:\n"
+                    + install_command())
         return
     session = Session()
     session.start()
