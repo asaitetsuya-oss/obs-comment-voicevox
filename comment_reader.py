@@ -1,756 +1,850 @@
 """
 comment_reader.py
-YouTube Live / Twitch のコメントを取得して VOICEVOX で読み上げる OBS スクリプト
+YouTube Live / Twitch のコメントを VOICEVOX で読み上げる OBS スクリプト
 
 依存ライブラリ:
-  pip install websocket-client requests sounddevice numpy
+  python -m pip install websocket-client requests sounddevice numpy
 """
 
-import obspython as obs
-import threading
-import queue
-import time
-import re
 import io
-import wave
+import json
+import os
+import queue
+import random
+import re
 import subprocess
-import requests
+import threading
+import time
+import wave
+from collections import OrderedDict, namedtuple
 
-# ─── 設定（OBS スクリプト設定画面で変更可能） ────────────────────────────────
+import obspython as obs
 
-cfg = {
-    "voicevox_url":    "http://localhost:50021",
-    # VOICEVOX エンジン exe パス（環境に合わせて変更）
-    # 標準インストール先: C:\Users\<ユーザー名>\AppData\Local\Programs\VOICEVOX\vv-engine\run.exe
-    "voicevox_engine": r"C:\Users\YOUR_USERNAME\AppData\Local\Programs\VOICEVOX\vv-engine\run.exe",
+MISSING = []
+try:
+    import requests
+except ImportError:
+    MISSING.append("requests")
+try:
+    import websocket
+except ImportError:
+    MISSING.append("websocket-client")
+try:
+    import numpy as np
+except ImportError:
+    MISSING.append("numpy")
+try:
+    import sounddevice as sd
+except (ImportError, OSError):
+    MISSING.append("sounddevice")
 
-    # スピーカー ID（VOICEVOX API の speaker パラメータ）
-    # ─────────────────────────────────────────────────────
-    # 四国めたん : ノーマル=2  あまあま=0  ツンツン=6  セクシー=4  ささやき=36  ヒソヒソ=37
-    # ずんだもん : ノーマル=3  あまあま=1  ツンツン=7  セクシー=5  ささやき=22  ヒソヒソ=38  ヘロヘロ=75  なみだめ=76
-    # 春日部つむぎ: ノーマル=8
-    # 雨晴はう   : ノーマル=10
-    # 波音リツ   : ノーマル=9   クイーン=65
-    # 玄野武宏   : ノーマル=11  喜び=39    ツンギレ=40  悲しみ=41
-    # 白上虎太郎 : ふつう=12   わーい=32   びくびく=33  おこ=34    びえーん=35
-    # 青山龍星   : ノーマル=13  熱血=81    不機嫌=82    喜び=83    しっとり=84  かなしみ=85  囁き=86
-    # 冥鳴ひまり : ノーマル=14
-    # 九州そら   : ノーマル=16  あまあま=15 ツンツン=17  セクシー=18  ささやき=19
-    # ※ 起動中のVOICEVOXエンジンに GET /speakers でフルリストを確認できます
-    "speaker_id":      3,   # デフォルト: ずんだもん ノーマル
 
-    "max_text_len":    40,             # 読み上げ最大文字数（comment_len_limit_enabled=False 時のフォールバック）
-    "read_username":   True,           # ユーザー名を読み上げるか
-    "audio_device":    "CABLE Input",  # VB-Audio デバイス名（部分一致） / NVIDIA Broadcast 等も可
+# ─── 設定の定義 ───────────────────────────────────────────────────────────────
+# 既定値・設定画面・読み込みはすべてこの表から作る。項目を増やすときは1行足す。
 
-    # 音声パラメータ（VOICEVOX audio_query の各フィールドに対応）
-    "volume_scale":     1.0,   # ボリューム        0.0〜2.0
-    "speed_scale":      1.0,   # 読み上げ速度      0.5〜2.0
-    "pitch_scale":      0.0,   # ピッチ           -0.15〜0.15
-    "intonation_scale": 1.0,   # イントネーション   0.0〜2.0
-    "pre_phoneme_len":  1.0,   # 息継ぎ（前）      0.0〜1.5
-    "post_phoneme_len": 1.0,   # 息継ぎ（後）      0.0〜1.5
+Setting = namedtuple("Setting", "key kind default label range")
 
-    # YouTube
-    "yt_enabled":     True,
-    "yt_channel_url": "",     # 例: https://www.youtube.com/@your_channel
 
-    # フィルタ
-    "block_users": "",  # 読み上げ除外ユーザー（カンマ区切り、アカウント名で指定）
+def _s(key, kind, default, label, *range_):
+    return Setting(key, kind, default, label, range_)
 
-    # 文字数制限
-    "comment_len_limit_enabled": True,   # コメント読み上げ文字数制限 有効/無効
-    "comment_len_limit":         50,     # コメント読み上げ最大文字数
-    "name_len_limit_enabled":    True,   # 名前読み上げ文字数制限 有効/無効
-    "name_len_limit":            10,     # 名前読み上げ最大文字数
 
-    # フィルタ追加オプション
-    "exclude_emoji":             False,  # 絵文字を除外する
-    "exclude_yt_stamp":          False,  # カスタムスタンプを読み上げない（YouTube）
-    "exclude_gift":              False,  # ギフト画像を読み上げない
-    "emoji_image_limit_enabled": False,  # 絵文字/画像数制限
-    "emoji_image_limit":         5,      # 絵文字/画像 上限数
-    "read_system_message":       False,  # システムメッセージの読み上げ
+SETTINGS = [
+    ("VOICEVOX", [
+        _s("voicevox_url", "text", "http://127.0.0.1:50021", "VOICEVOX URL"),
+        _s("voicevox_engine", "text",
+           os.path.expandvars(r"%LOCALAPPDATA%\Programs\VOICEVOX\vv-engine\run.exe"),
+           "エンジン exe パス"),
+        _s("speaker_id", "speaker", 3, "スピーカー"),
+        _s("audio_device", "device", "CABLE Input", "音声出力デバイス（部分一致）"),
+        _s("volume_scale", "float", 1.0, "ボリューム", 0.0, 2.0, 0.05),
+        _s("speed_scale", "float", 1.0, "読み上げ速度", 0.5, 2.0, 0.05),
+        _s("pitch_scale", "float", 0.0, "ピッチ", -0.15, 0.15, 0.01),
+        _s("intonation_scale", "float", 1.0, "イントネーション", 0.0, 2.0, 0.05),
+        _s("pre_phoneme_len", "float", 0.1, "読み上げ前の無音（秒）", 0.0, 1.5, 0.05),
+        _s("post_phoneme_len", "float", 0.1, "読み上げ後の無音（秒）", 0.0, 1.5, 0.05),
+    ]),
+    ("YouTube", [
+        _s("yt_enabled", "bool", True, "YouTube 有効"),
+        _s("yt_channel_url", "text", "", "チャンネル URL"),
+    ]),
+    ("Twitch", [
+        _s("tw_enabled", "bool", True, "Twitch 有効"),
+        _s("tw_channel", "text", "", "チャンネル名"),
+    ]),
+    ("読み上げ内容", [
+        _s("read_username", "bool", True, "ユーザー名を読み上げる"),
+        _s("read_format", "text", "{name}。{comment}", "コメントの形式  {name} {comment}"),
+        _s("comment_len_limit_enabled", "bool", True, "コメントの文字数を制限する"),
+        _s("comment_len_limit", "int", 50, "　コメント最大文字数", 1, 500, 1),
+        _s("name_len_limit_enabled", "bool", True, "名前の文字数を制限する"),
+        _s("name_len_limit", "int", 10, "　名前最大文字数", 1, 100, 1),
+        _s("read_system_message", "bool", False, "通知を読み上げる（スパチャ金額・メンバー・サブスク・レイド）"),
+        _s("exclude_gift", "bool", False, "　ギフト・ステッカーの通知は読み上げない"),
+        _s("notify_read_format", "text", "{comment}", "通知の形式  {comment}"),
+        _s("queue_limit", "int", 20, "読み上げ待ちの上限（超えたら古い順に捨てる）", 1, 200, 1),
+    ]),
+    ("除外", [
+        _s("exclude_emoji", "bool", False, "絵文字を読み上げない"),
+        _s("exclude_yt_stamp", "bool", False, "スタンプ・エモートを読み上げない"),
+        _s("emoji_image_limit_enabled", "bool", False, "絵文字・スタンプが多いコメントを読み上げない"),
+        _s("emoji_image_limit", "int", 5, "　絵文字・スタンプの上限数", 0, 50, 1),
+        _s("block_users", "text", "", "除外ユーザー（カンマ区切り）"),
+        _s("block_comments", "multiline", "", "除外フレーズ（行区切り）"),
+    ]),
+]
+ALL_SETTINGS = [s for _, group in SETTINGS for s in group]
 
-    # 読み上げフォーマット
-    "block_comments":       "",                  # 読み上げ除外ワード・フレーズ（行区切り）
-    "read_format":          "{name}。{comment}", # 通常コメントの読み上げフォーマット
-    "notify_read_format":   "{comment}",         # 通知メッセージの読み上げフォーマット
+# エンジンに問い合わせる前に出しておく話者。起動後は GET /speakers の結果に置き換わる。
+FALLBACK_SPEAKERS = [
+    (3, "ずんだもん　ノーマル"), (1, "ずんだもん　あまあま"),
+    (2, "四国めたん　ノーマル"), (0, "四国めたん　あまあま"),
+    (8, "春日部つむぎ　ノーマル"), (10, "雨晴はう　ノーマル"),
+    (9, "波音リツ　ノーマル"), (11, "玄野武宏　ノーマル"),
+    (12, "白上虎太郎　ふつう"), (13, "青山龍星　ノーマル"),
+    (14, "冥鳴ひまり　ノーマル"), (16, "九州そら　ノーマル"),
+]
 
-    # Twitch
-    "tw_enabled": True,
-    "tw_channel": "",   # Twitch チャンネル名（例: asai_501xx）
-    "tw_oauth":   "",   # OAuth トークン: https://twitchapps.com/tmi/ で取得
-    "tw_nick":    "",   # Twitch ログインユーザー名（チャンネル名と同じでよい場合が多い）
-}
+cfg = {s.key: s.default for s in ALL_SETTINGS}  # 更新時は丸ごと差し替える
+speakers = []
+session = None
 
-# ─── 内部状態 ────────────────────────────────────────────────────────────────
 
-tts_queue:    queue.Queue = queue.Queue()
-running       = False
-yt_thread     = None
-tw_thread     = None
-tts_thread    = None
-voicevox_proc = None
-seen_yt_ids: set = set()  # YouTube既読メッセージID
+def log(tag, message):
+    print(f"[{tag}] {message}")
 
-# ─── VOICEVOX エンジン 起動 / 終了 ───────────────────────────────────────────
 
-def start_voicevox():
-    global voicevox_proc
+# ─── コメントの整形 ───────────────────────────────────────────────────────────
+# コメントは (種類, 文字列) の並びで扱う。種類は "text" か "stamp"。
 
-    # すでに起動済みか確認
-    try:
-        requests.get(f"{cfg['voicevox_url']}/version", timeout=1)
-        print("[VOICEVOX] 既に起動済み。自動起動をスキップします")
-        return
-    except Exception:
-        pass
+_EMOJI_BASE = (
+    "[\U0001F000-\U0001F1E5\U0001F200-\U0001FAFF\u2600-\u27BF"
+    "\u231A\u231B\u23E9-\u23FA\u2B05-\u2B07\u2B1B\u2B1C\u2B50\u2B55]"
+)
+_EMOJI_ONE = _EMOJI_BASE + "[\uFE0F\U0001F3FB-\U0001F3FF]*[\U000E0020-\U000E007F]*"
+EMOJI_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF]{2}"          # 国旗
+    "|[0-9#*]\uFE0F?\u20E3"               # 囲み数字
+    "|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA]\uFE0F"
+    f"|{_EMOJI_ONE}(?:\u200D(?:{_EMOJI_ONE}|[\u2640\u2642\u2695]\uFE0F?))*"
+)
 
-    exe = cfg["voicevox_engine"]
-    print(f"[VOICEVOX] 起動中: {exe}")
-    try:
-        voicevox_proc = subprocess.Popen(
-            [exe],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except Exception as e:
-        print(f"[VOICEVOX] 起動失敗: {e}")
-        return
-    for _ in range(30):
+
+def _name_key(name):
+    return name.strip().lstrip("@").lower()
+
+
+def is_blocked_user(c, *names):
+    blocked = {_name_key(u) for u in c["block_users"].split(",")} - {""}
+    return any(_name_key(n) in blocked for n in names)
+
+
+def is_blocked_text(c, text):
+    phrases = (p.strip().lower() for p in c["block_comments"].splitlines())
+    return any(p and p in text.lower() for p in phrases)
+
+
+def _fill(fmt, **values):
+    # 1回で置き換える。コメント本文に {name} と書かれても展開しない。
+    return re.sub(r"\{(name|comment)\}", lambda m: values.get(m.group(1), ""), fmt)
+
+
+def build_comment(c, name, parts):
+    """読み上げる文を返す。読まないコメントなら None。"""
+    if is_blocked_text(c, "".join(value for _, value in parts)):
+        return None
+
+    if c["emoji_image_limit_enabled"]:
+        count = sum(1 if kind == "stamp" else len(EMOJI_RE.findall(value))
+                    for kind, value in parts)
+        if count > c["emoji_image_limit"]:
+            return None
+
+    if c["exclude_yt_stamp"]:
+        parts = [p for p in parts if p[0] != "stamp"]
+    message = "".join(value for _, value in parts)
+    name = name.lstrip("@")
+    if c["exclude_emoji"]:
+        message = EMOJI_RE.sub("", message)
+        name = EMOJI_RE.sub("", name)
+    message = " ".join(message.split())
+    if not message:
+        return None
+
+    if c["comment_len_limit_enabled"]:
+        message = message[:c["comment_len_limit"]]
+    if c["name_len_limit_enabled"]:
+        name = name[:c["name_len_limit"]]
+    fmt = c["read_format"] or "{name}。{comment}"
+    return _fill(fmt if c["read_username"] else "{comment}", name=name, comment=message)
+
+
+# ─── VOICEVOX ─────────────────────────────────────────────────────────────────
+
+def fetch_speakers(url):
+    res = requests.get(f"{url}/speakers", timeout=3)
+    res.raise_for_status()
+    return [
+        (style["id"], f"{sp['name']}　{style['name']}")
+        for sp in res.json() for style in sp["styles"]
+        if style.get("type", "talk") == "talk"
+    ]
+
+
+class Engine:
+    """VOICEVOX エンジン。自分で起動したときだけ終了させる。"""
+
+    def __init__(self, stop):
+        self.stop_event = stop
+        self.proc = None
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def url():
+        return cfg["voicevox_url"].strip().rstrip("/")
+
+    def alive(self):
         try:
-            requests.get(f"{cfg['voicevox_url']}/version", timeout=1)
-            print("[VOICEVOX] 起動完了")
-            return
-        except Exception:
-            time.sleep(1)
-    print("[VOICEVOX] 起動タイムアウト（続行します）")
+            return requests.get(f"{self.url()}/version", timeout=2).ok
+        except requests.RequestException:
+            return False
 
-
-def stop_voicevox():
-    global voicevox_proc
-    if voicevox_proc and voicevox_proc.poll() is None:
-        voicevox_proc.terminate()
-        try:
-            voicevox_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            voicevox_proc.kill()
-        print("[VOICEVOX] 終了しました")
-    voicevox_proc = None
-
-# ─── VOICEVOX + sounddevice 読み上げ ─────────────────────────────────────────
-
-def find_device_index(name_hint: str):
-    try:
-        import sounddevice as sd
-        for i, d in enumerate(sd.query_devices()):
-            if name_hint.lower() in d["name"].lower() and d["max_output_channels"] > 0:
-                return i
-    except Exception as e:
-        print(f"[TTS] デバイス検索失敗: {e}")
-    return None
-
-
-def speak(text: str):
-    try:
-        import sounddevice as sd
-        import numpy as np
-
-        r = requests.post(
-            f"{cfg['voicevox_url']}/audio_query",
-            params={"text": text, "speaker": cfg["speaker_id"]},
-            timeout=5,
-        )
-        r.raise_for_status()
-        query = r.json()
-
-        # 音声パラメータを上書き
-        query["volumeScale"]       = cfg["volume_scale"]
-        query["speedScale"]        = cfg["speed_scale"]
-        query["pitchScale"]        = cfg["pitch_scale"]
-        query["intonationScale"]   = cfg["intonation_scale"]
-        query["prePhonemeLength"]  = cfg["pre_phoneme_len"]
-        query["postPhonemeLength"] = cfg["post_phoneme_len"]
-
-        audio_res = requests.post(
-            f"{cfg['voicevox_url']}/synthesis",
-            params={"speaker": cfg["speaker_id"]},
-            json=query,
-            timeout=10,
-        )
-        audio_res.raise_for_status()
-
-        wav_bytes = io.BytesIO(audio_res.content)
-        with wave.open(wav_bytes) as wf:
-            samplerate = wf.getframerate()
-            n_channels = wf.getnchannels()
-            frames     = wf.readframes(wf.getnframes())
-
-        audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        if n_channels > 1:
-            audio_np = audio_np.reshape(-1, n_channels)
-
-        device_idx = find_device_index(cfg["audio_device"])
-        sd.play(audio_np, samplerate=samplerate, device=device_idx)
-        sd.wait()
-
-    except Exception as e:
-        print(f"[TTS] Error: {e}")
-
-
-def tts_worker():
-    while running:
-        try:
-            text = tts_queue.get(timeout=1)
-            speak(text)
-            tts_queue.task_done()
-        except queue.Empty:
-            continue
-
-
-def is_blocked(name: str) -> bool:
-    blocked = [u.strip().lower() for u in cfg["block_users"].split(",") if u.strip()]
-    return name.lower() in blocked
-
-
-def is_comment_blocked(text: str) -> bool:
-    """読み上げ除外フレーズが含まれていればTrueを返す"""
-    phrases = [p.strip() for p in cfg["block_comments"].splitlines() if p.strip()]
-    for phrase in phrases:
-        if phrase.lower() in text.lower():
+    def ensure(self):
+        """使える状態なら True。起動していなければ起動して待つ。"""
+        if self.alive():
             return True
-    return False
+        exe = cfg["voicevox_engine"].strip().strip('"')
+        with self.lock:
+            if self.stop_event.is_set():
+                return False
+            if self.proc is None or self.proc.poll() is not None:
+                log("VOICEVOX", f"起動中: {exe}")
+                try:
+                    self.proc = subprocess.Popen(
+                        [exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except OSError as e:
+                    log("VOICEVOX", f"起動できません: {e}")
+                    return False
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not self.stop_event.wait(1):
+            if self.alive():
+                log("VOICEVOX", "起動完了")
+                return True
+            if self.proc.poll() is not None:
+                log("VOICEVOX", f"エンジンが終了しました（コード {self.proc.returncode}）")
+                return False
+        if not self.stop_event.is_set():
+            log("VOICEVOX", "60秒待っても応答がありません")
+        return False
+
+    def shutdown(self):
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            log("VOICEVOX", "終了しました")
 
 
-def _strip_emoji(text: str) -> str:
-    """Unicode絵文字を除去する"""
-    emoji_pattern = re.compile(
-        "["
-        "\U0001F600-\U0001F64F"
-        "\U0001F300-\U0001F5FF"
-        "\U0001F680-\U0001F9FF"
-        "\U00002600-\U000027BF"
-        "\U0001FA00-\U0001FA6F"
-        "\U0001FA70-\U0001FAFF"
-        "\u2702-\u27B0"
-        "]+",
-        flags=re.UNICODE,
-    )
-    return emoji_pattern.sub("", text).strip()
+# ─── ワーカー ─────────────────────────────────────────────────────────────────
+
+class Worker(threading.Thread):
+    tag = ""
+
+    def __init__(self, owner):
+        super().__init__(daemon=True)
+        self.owner = owner
+        self.stop_event = owner.stop_event
+        self._last_status = None
+
+    @property
+    def stopped(self):
+        return self.stop_event.is_set()
+
+    def status(self, message):
+        """同じ状態が続く間は1回だけログに出す。"""
+        if message != self._last_status:
+            self._last_status = message
+            log(self.tag, message)
 
 
-def build_read_text(name: str, message: str, is_notify: bool = False) -> str:
-    # 絵文字除外
-    if cfg["exclude_emoji"]:
-        message = _strip_emoji(message)
-        name    = _strip_emoji(name)
+class Speaker(Worker):
+    tag = "読み上げ"
+    RETRY = 30  # エンジンを起動できなかったとき、次に試すまでの秒数
 
-    # コメント文字数制限
-    if cfg["comment_len_limit_enabled"]:
-        message = message[:cfg["comment_len_limit"]]
-    else:
-        message = message[:cfg["max_text_len"]]  # 従来のフォールバック
+    def run(self):
+        global speakers
+        self.http = requests.Session()
+        self.retry_at = 0
+        if self._engine_ready():
+            try:
+                speakers = fetch_speakers(Engine.url())
+            except (requests.RequestException, ValueError, KeyError) as e:
+                log(self.tag, f"話者一覧を取得できません: {e}")
+        while not self.stopped:
+            try:
+                text = self.owner.queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._speak(text)
+            except requests.ConnectionError:
+                if self._engine_ready():
+                    self._speak_again(text)
+            except Exception as e:
+                log(self.tag, f"エラー: {e}")
 
-    # 名前文字数制限
-    if cfg["name_len_limit_enabled"]:
-        name = name[:cfg["name_len_limit"]]
+    def _engine_ready(self):
+        if time.monotonic() < self.retry_at:
+            return False
+        ready = self.owner.engine.ensure()
+        self.retry_at = 0 if ready else time.monotonic() + self.RETRY
+        return ready
 
-    # フォーマット適用
-    if is_notify:
-        fmt = cfg.get("notify_read_format", "{comment}")
-    else:
-        fmt = cfg.get("read_format", "{name}。{comment}")
+    def _speak_again(self, text):
+        try:
+            self._speak(text)
+        except Exception as e:
+            log(self.tag, f"エラー: {e}")
 
-    if not cfg["read_username"] and not is_notify:
-        # ユーザー名読み上げOFFの場合はname部分を空に
-        fmt = "{comment}"
+    def _speak(self, text):
+        audio, rate = self._synthesize(text)
+        if self.stopped:
+            return
+        sd.play(audio, samplerate=rate, device=self._device())
+        try:
+            while sd.get_stream().active and not self.stop_event.wait(0.03):
+                pass
+        finally:
+            sd.stop()
 
-    return fmt.replace("{name}", name).replace("{comment}", message)
+    def _synthesize(self, text):
+        c = cfg
+        url = Engine.url()
+        res = self.http.post(f"{url}/audio_query", timeout=10,
+                             params={"text": text, "speaker": c["speaker_id"]})
+        res.raise_for_status()
+        query = res.json()
+        query.update(
+            volumeScale=c["volume_scale"],
+            speedScale=c["speed_scale"],
+            pitchScale=c["pitch_scale"],
+            intonationScale=c["intonation_scale"],
+            prePhonemeLength=c["pre_phoneme_len"],
+            postPhonemeLength=c["post_phoneme_len"],
+        )
+        res = self.http.post(f"{url}/synthesis", timeout=60, json=query,
+                             params={"speaker": c["speaker_id"]})
+        res.raise_for_status()
+        with wave.open(io.BytesIO(res.content)) as wav:
+            frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+            return frames.reshape(-1, wav.getnchannels()), wav.getframerate()
 
-# ─── YouTube: 進行中ライブの video_id を自動取得 ─────────────────────────────
+    def _device(self):
+        hint = cfg["audio_device"].strip().lower()
+        if not hint:
+            return None
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_output_channels"] > 0 and hint in d["name"].lower():
+                return i
+        self.status(f"「{cfg['audio_device']}」が見つからないため、既定のデバイスで再生します")
+        return None
+
+
+class Source(Worker):
+    """コメント取得元。設定で対象が変わったら、つなぎ直す。"""
+
+    def target(self):
+        """接続先。無効・未設定なら空文字。"""
+        raise NotImplementedError
+
+    def session(self, target):
+        """つないで読み続ける。戻り値は、次につなぐまでの秒数。"""
+        raise NotImplementedError
+
+    def run(self):
+        while not self.stopped:
+            target = self.target()
+            if not target:
+                self.stop_event.wait(1)
+                continue
+            try:
+                delay = self.session(target)
+            except Exception as e:
+                self.status(f"切断: {e}")
+                delay = 10
+            self.pause(delay, target)
+
+    def changed(self, target):
+        return self.stopped or self.target() != target
+
+    def pause(self, seconds, target):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not self.changed(target):
+            self.stop_event.wait(min(1, max(0, deadline - time.monotonic())))
+
+    def comment(self, name, parts, *aliases):
+        c = cfg
+        if not is_blocked_user(c, name, *aliases):
+            self.owner.say(build_comment(c, name, parts))
+
+    def notify(self, name, text, gift=False):
+        c = cfg
+        if (not c["read_system_message"] or (gift and c["exclude_gift"])
+                or is_blocked_user(c, name) or is_blocked_text(c, text)):
+            return
+        self.owner.say(_fill(c["notify_read_format"] or "{comment}",
+                             name=name.lstrip("@"), comment=text))
+
+
+# ─── YouTube（非公式 API） ────────────────────────────────────────────────────
 
 YT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
     "Accept-Language": "ja,en;q=0.9",
 }
 
 
-def fetch_live_video_id(channel_url: str):
-    live_url = channel_url.rstrip("/") + "/live"
-    try:
-        res = requests.get(live_url, headers=YT_HEADERS, timeout=10, allow_redirects=True)
-        m = re.search(r"watch\?v=([a-zA-Z0-9_-]{11})", res.url)
-        if m:
-            return m.group(1)
-        matches = re.findall(r'"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"', res.text)
-        if matches:
-            return matches[0]
-    except Exception as e:
-        print(f"[YT] video_id 取得失敗: {e}")
-    return None
-
-# ─── YouTube コメント取得（非公式ポーリング） ────────────────────────────────
-
-def fetch_yt_chat(video_id: str, continuation: str = None):
-    """
-    YouTube Live Chat を非公式APIでポーリングして取得する。
-    continuation トークンを使って続きを取得する。
-    """
-    if continuation:
-        url = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat"
-        body = {
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20240101.00.00",
-                    "hl": "ja",
-                    "gl": "JP",
-                }
-            },
-            "continuation": continuation,
-        }
-        res = requests.post(url, json=body, headers=YT_HEADERS, timeout=10)
-        data = res.json()
-    else:
-        url = f"https://www.youtube.com/watch?v={video_id}"
-        res = requests.get(url, headers=YT_HEADERS, timeout=10)
-        # ytInitialData から liveChatRenderer の continuation を取得
-        # 複数のパターンを試す
-        patterns = [
-            r'"liveChatRenderer"[^}]*"continuations"\s*:\s*\[\s*\{[^}]*"continuation"\s*:\s*"([^"]+)"',
-            r'"selected":true[^}]*"continuation"\s*:\s*"([^"]+)"',
-            r'"reloadContinuationData"\s*:\s*\{[^}]*"continuation"\s*:\s*"([^"]+)"',
-            r'"invalidationContinuationData"\s*:\s*\{[^}]*"continuation"\s*:\s*"([^"]+)"',
-            r'"timedContinuationData"\s*:\s*\{[^}]*"continuation"\s*:\s*"([^"]+)"',
-        ]
-        for pat in patterns:
-            m = re.search(pat, res.text)
-            if m:
-                return [], m.group(1)
-        # フォールバック: liveChatRenderer周辺だけ抜き出してcontinuationを探す
-        m = re.search(r'"liveChatRenderer":\{"continuations":\[(\{.{50,2000}?\})\]', res.text)
-        if m:
-            try:
-                import json as _json
-                cont_obj = _json.loads("[" + m.group(1) + "]")
-                for c in cont_obj:
-                    for v in c.values():
-                        if isinstance(v, dict) and "continuation" in v:
-                            return [], v["continuation"]
-            except Exception as e:
-                print(f"[YT] liveChatRenderer パースエラー: {e}")
-        # 最終手段: "continuation" の値を全部拾って長いものを使う
-        all_conts = re.findall(r'"continuation"\s*:\s*"([A-Za-z0-9_\-]{50,})"', res.text)
-        if all_conts:
-            # 最も長いものがlivechat用の可能性が高い
-            best = max(all_conts, key=len)
-            return [], best
-        print("[YT] continuationトークンが見つかりません")
-        return [], None
-
-    # レスポンスからメッセージとnext continuationを抽出
-    messages = []
-    try:
-        actions = (
-            data.get("continuationContents", {})
-                .get("liveChatContinuation", {})
-                .get("actions", [])
-        )
-        for action in actions:
-            item = (
-                action.get("addChatItemAction", {})
-                      .get("item", {})
-                      .get("liveChatTextMessageRenderer", {})
-            )
-            if not item:
-                continue
-            name = item.get("authorName", {}).get("simpleText", "")
-            runs = item.get("message", {}).get("runs", [])
-            text = "".join(r.get("text", "") for r in runs)
-            msg_id = item.get("id", "")
-            if name and text:
-                messages.append((msg_id, name, text))
-
-        # next continuation
-        conts = (
-            data.get("continuationContents", {})
-                .get("liveChatContinuation", {})
-                .get("continuations", [{}])
-        )
-        next_cont = None
-        for c in conts:
-            next_cont = (
-                c.get("invalidationContinuationData", {}).get("continuation") or
-                c.get("timedContinuationData", {}).get("continuation") or
-                c.get("liveChatReplayContinuationData", {}).get("continuation")
-            )
-            if next_cont:
-                break
-    except Exception as e:
-        print(f"[YT] パースエラー: {e}")
-
-    return messages, next_cont
+def yt_video_id(url):
+    m = re.search(r"(?:[?&]v=|youtu\.be/|/live/)([\w-]{11})(?![\w-])", url)
+    return m.group(1) if m else None
 
 
-def yt_worker():
-    while running:
-        channel_url = cfg["yt_channel_url"].strip()
-        if not channel_url:
-            time.sleep(5)
-            continue
+def yt_live_url(url):
+    """チャンネル URL（/streams などが付いていてもよい）か @ハンドルを /live に直す。"""
+    m = re.search(r"(@[^/?#\s]+|(?:channel|c|user)/[^/?#\s]+)", url)
+    return f"https://www.youtube.com/{m.group(1)}/live" if m else None
 
-        print("[YT] ライブ検索中...")
-        video_id = fetch_live_video_id(channel_url)
 
+def yt_plain(node):
+    """simpleText / runs のどちらの形でも文字列にする。"""
+    node = node or {}
+    return node.get("simpleText") or "".join(r.get("text", "") for r in node.get("runs", []))
+
+
+def yt_parts(message):
+    parts = []
+    for run in (message or {}).get("runs", []):
+        emoji = run.get("emoji")
+        if emoji is None:
+            parts.append(("text", run.get("text", "")))
+        elif emoji.get("isCustomEmoji"):
+            label = (emoji.get("shortcuts") or [""])[0].strip(":_")
+            parts.append(("stamp", label.replace("-", " ").replace("_", " ")))
+        else:
+            parts.append(("text", emoji.get("emojiId", "")))
+    return parts
+
+
+def yt_continuation(chat):
+    for c in chat.get("continuations", []):
+        for data in c.values():
+            if isinstance(data, dict) and data.get("continuation"):
+                return data["continuation"], data.get("timeoutMs", 3000) / 1000
+    return None, 0
+
+
+class YouTube(Source):
+    tag = "YouTube"
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.seen = OrderedDict()
+        self.started_usec = time.time() * 1e6
+
+    def target(self):
+        c = cfg
+        return c["yt_channel_url"].strip() if c["yt_enabled"] else ""
+
+    def session(self, target):
+        http = requests.Session()
+        http.headers.update(YT_HEADERS)
+
+        video_id = yt_video_id(target) or self._find_live(http, target)
         if not video_id:
-            print("[YT] 進行中のライブが見つかりません。30秒後に再試行...")
-            time.sleep(30)
-            continue
+            return 30
+        continuation, version = self._open_chat(http, video_id)
+        if not continuation:
+            self.status(f"チャットを開けません（終了済みかチャット無効）: {video_id}")
+            return 30
+        self.status(f"接続しました: {video_id}")
 
-        print(f"[YT] 接続中: {video_id}")
-        continuation = None
-
-        try:
-            # 初回: continuation トークンを取得
-            _, continuation = fetch_yt_chat(video_id)
-            if not continuation:
-                print("[YT] continuation 取得失敗。30秒後に再試行...")
-                time.sleep(30)
+        errors = 0
+        while not self.changed(target):
+            try:
+                chat = self._poll(http, continuation, version)
+                errors = 0
+            except (requests.RequestException, ValueError):
+                errors += 1
+                if errors >= 5:
+                    raise
+                self.pause(2 * errors, target)
                 continue
+            for action in chat.get("actions", []):
+                for kind, item in action.get("addChatItemAction", {}).get("item", {}).items():
+                    self._on_item(kind, item)
+            continuation, interval = yt_continuation(chat)
+            if not continuation:
+                self.status("配信が終了しました")
+                return 30
+            # 返ってくる間隔はプッシュ通知が前提で長いので、3秒までに縮める
+            self.pause(min(max(interval, 1), 3), target)
+        return 0
 
-            while running:
-                messages, continuation = fetch_yt_chat(video_id, continuation)
-                for msg_id, name, text in messages:
-                    if msg_id and msg_id in seen_yt_ids:
-                        continue
-                    if msg_id:
-                        seen_yt_ids.add(msg_id)
-                    if not is_blocked(name) and not is_comment_blocked(text):
-                        tts_queue.put(build_read_text(name, text))
-                if not continuation:
-                    print("[YT] 配信終了または切断")
-                    break
-                time.sleep(3)
+    def _find_live(self, http, target):
+        url = yt_live_url(target)
+        if not url:
+            self.status(f"チャンネル URL を読み取れません: {target}")
+            return None
+        res = http.get(url, timeout=10)
+        if res.status_code == 404:
+            self.status(f"チャンネルが見つかりません: {target}")
+            return None
+        res.raise_for_status()
+        # 配信中（待機所を含む）だけ canonical が動画になる。それ以外はチャンネルを指す。
+        m = re.search(r'<link rel="canonical" href="[^"]*[?&]v=([\w-]{11})"', res.text)
+        if not m:
+            self.status("配信の開始を待っています")
+            return None
+        return m.group(1)
 
-        except Exception as e:
-            print(f"[YT] エラー: {e}")
-
-        if running:
-            print("[YT] 30秒後に再接続...")
-            time.sleep(30)
-
-# ─── Twitch コメント取得（IRC over WebSocket） ────────────────────────────────
-
-def tw_worker():
-    try:
-        import websocket
-    except ImportError:
-        print("[TW] websocket-client がインストールされていません: pip install websocket-client")
-        return
-
-    channel = f"#{cfg['tw_channel'].lstrip('#')}"
-    IRC_URL = "wss://irc-ws.chat.twitch.tv:443"
-
-    while running:
-        oauth = cfg["tw_oauth"].strip()
-        if not oauth:
-            print("[TW] OAuth トークンが未設定です")
-            time.sleep(10)
-            continue
-
-        print(f"[TW] 接続中: {channel}")
+    @staticmethod
+    def _open_chat(http, video_id):
+        res = http.get("https://www.youtube.com/live_chat", timeout=10,
+                       params={"v": video_id, "is_popout": "1"})
+        res.raise_for_status()
+        data = re.search(r'ytInitialData"?\]?\s*=\s*(?=\{)', res.text)
+        version = re.search(r'"INNERTUBE_CLIENT_VERSION":"([^"]+)"', res.text)
+        if not data or not version:
+            raise RuntimeError("チャットページの形式が変わっています")
+        page, _ = json.JSONDecoder().raw_decode(res.text, data.end())
+        chat = page.get("contents", {}).get("liveChatRenderer")
+        if not chat:
+            return None, None
+        # 既定の「トップチャット」は一部のコメントが省かれるので、全件の「チャット」を選ぶ
         try:
-            ws = websocket.create_connection(IRC_URL, sslopt={"cert_reqs": 0})
-            ws.send("CAP REQ :twitch.tv/tags")  # display-name などのタグを受け取る
-            ws.send(f"PASS {oauth}")
-            ws.send(f"NICK {cfg['tw_nick']}")
-            ws.send(f"JOIN {channel}")
-            ws.settimeout(30)
+            menu = (chat["header"]["liveChatHeaderRenderer"]["viewSelector"]
+                    ["sortFilterSubMenuRenderer"]["subMenuItems"])
+            continuation = menu[1]["continuation"]["reloadContinuationData"]["continuation"]
+        except (KeyError, IndexError):
+            continuation, _ = yt_continuation(chat)
+        return continuation, version.group(1)
 
-            while running:
-                try:
-                    raw = ws.recv()
-                except websocket.WebSocketTimeoutException:
-                    ws.send("PING :tmi.twitch.tv")
-                    continue
+    @staticmethod
+    def _poll(http, continuation, version):
+        res = http.post(
+            "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat",
+            params={"prettyPrint": "false"}, timeout=10,
+            json={
+                "context": {"client": {"clientName": "WEB", "clientVersion": version,
+                                       "hl": "ja", "gl": "JP"}},
+                "continuation": continuation,
+            },
+        )
+        res.raise_for_status()
+        return res.json().get("continuationContents", {}).get("liveChatContinuation", {})
 
-                for line in raw.strip().split("\r\n"):
-                    if line.startswith("PING"):
-                        ws.send("PONG :tmi.twitch.tv")
-                    elif "PRIVMSG" in line:
-                        try:
-                            # IRCv3タグを取得（タグ部分は先頭 @ から最初の " :" まで）
-                            tags = {}
-                            if line.startswith("@"):
-                                tag_end = line.index(" :")
-                                tags_part = line[1:tag_end]
-                                tags = dict(
-                                    t.split("=", 1) for t in tags_part.split(";") if "=" in t
-                                )
-                            # display-name（ニックネーム）、なければlogin（アカウント名）
-                            display_name = tags.get("display-name", "").strip()
-                            login_name   = tags.get("login", "").strip()
-                            if not login_name:
-                                # タグにloginがない場合はIRCのnickから取得
-                                irc_part = line[line.index(" :") + 2:]
-                                login_name = irc_part.split("!")[0]
-                            name = display_name if display_name else login_name
-                            message = line.split("PRIVMSG")[1].split(":", 1)[1].strip()
-                            if message.startswith("!"):
-                                continue
-                            # 除外リストはアカウント名・ニックネーム両方チェック
-                            if not is_blocked(login_name) and not is_blocked(display_name) and not is_comment_blocked(message):
-                                tts_queue.put(build_read_text(name, message))
-                        except Exception:
-                            pass
+    def _on_item(self, kind, item):
+        msg_id = item.get("id")
+        if not msg_id or msg_id in self.seen:
+            return
+        self.seen[msg_id] = True
+        if len(self.seen) > 5000:
+            self.seen.popitem(last=False)
+        # 接続直後は過去のコメントも届く。スクリプト起動より前のものは読まない。
+        if int(item.get("timestampUsec", self.started_usec)) < self.started_usec:
+            return
+
+        name = yt_plain(item.get("authorName"))
+        amount = yt_plain(item.get("purchaseAmountText"))
+        shown = name.lstrip("@")
+
+        if kind == "liveChatPaidMessageRenderer":
+            self.notify(name, f"{shown}さんから{amount}のスーパーチャット")
+        elif kind == "liveChatPaidStickerRenderer":
+            self.notify(name, f"{shown}さんから{amount}のスーパーステッカー", gift=True)
+        elif kind == "liveChatMembershipItemRenderer":
+            milestone = yt_plain(item.get("headerPrimaryText"))
+            self.notify(name, f"{shown}さん、{milestone}" if milestone
+                        else f"{shown}さんがメンバーになりました")
+        elif kind == "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer":
+            header = item.get("header", {}).get("liveChatSponsorshipsHeaderRenderer", {})
+            name = yt_plain(header.get("authorName"))
+            self.notify(name, f"{name.lstrip('@')}さん、{yt_plain(header.get('primaryText'))}",
+                        gift=True)
+        elif kind != "liveChatTextMessageRenderer":
+            return
+        if item.get("message"):
+            self.comment(name, yt_parts(item["message"]))
+
+
+# ─── Twitch（匿名の IRC over WebSocket） ──────────────────────────────────────
+
+IRC_RE = re.compile(
+    r"(?:@(?P<tags>\S+) +)?(?::(?P<prefix>\S+) +)?(?P<command>\S+)"
+    r"(?P<params>(?: +[^:\s]\S*)*)(?: +:(?P<text>.*))?", re.S)
+_TAG_ESCAPES = {"s": " ", ":": ";", "r": "\r", "n": "\n"}
+
+
+def parse_irc(line):
+    m = IRC_RE.match(line)
+    if not m:
+        return {}, "", "", ""
+    tags = {}
+    for tag in (m["tags"] or "").split(";"):
+        key, _, value = tag.partition("=")
+        tags[key] = re.sub(r"\\(.)", lambda e: _TAG_ESCAPES.get(e[1], e[1]), value)
+    return tags, (m["prefix"] or "").split("!")[0], m["command"], m["text"] or ""
+
+
+def twitch_parts(text, emotes):
+    """emotes タグ（例: 25:0-4,6-10/1902:12-16）の位置で、エモートを切り分ける。"""
+    spans = sorted((int(a), int(b) + 1) for a, b in re.findall(r"(\d+)-(\d+)", emotes))
+    parts, pos = [], 0
+    for start, end in spans:
+        parts += [("text", text[pos:start]), ("stamp", text[start:end])]
+        pos = end
+    return parts + [("text", text[pos:])]
+
+
+class Twitch(Source):
+    tag = "Twitch"
+    URL = "wss://irc-ws.chat.twitch.tv:443"
+
+    def target(self):
+        c = cfg
+        if not c["tw_enabled"]:
+            return ""
+        name = c["tw_channel"].strip().split("?")[0].rstrip("/")
+        return name.rsplit("/", 1)[-1].lstrip("#@").lower()
+
+    def session(self, target):
+        # 証明書は requests と同じ certifi の一覧で検証する
+        ws = websocket.create_connection(
+            self.URL, timeout=10, sslopt={"ca_certs": requests.certs.where()})
+        try:
+            ws.send("CAP REQ :twitch.tv/tags twitch.tv/commands")
+            ws.send(f"NICK justinfan{random.randint(10000, 99999)}")
+            ws.send(f"JOIN #{target}")
+            ws.settimeout(1)
+            return self._read(ws, target)
+        finally:
             ws.close()
-        except Exception as e:
-            print(f"[TW] エラー: {e}")
 
-        if running:
-            print("[TW] 5秒後に再接続...")
-            time.sleep(5)
+    def _read(self, ws, target):
+        opened = last = time.monotonic()
+        joined = pinged = False
+        while not self.changed(target):
+            now = time.monotonic()
+            if not joined and now - opened > 15:
+                self.status(f"チャンネルに入れません。名前を確認してください: {target}")
+                return 30
+            if now - last > 90:
+                raise RuntimeError("応答がありません")
+            if now - last > 60 and not pinged:
+                ws.send("PING :tmi.twitch.tv")
+                pinged = True
+            try:
+                raw = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            if not raw:
+                raise RuntimeError("サーバーが接続を閉じました")
+            last, pinged = time.monotonic(), False
 
-# ─── OBS スクリプト API ───────────────────────────────────────────────────────
+            for line in filter(None, raw.split("\r\n")):
+                tags, nick, command, text = parse_irc(line)
+                if command == "PING":
+                    ws.send(f"PONG :{text}")
+                elif command == "ROOMSTATE" and not joined:
+                    joined = True
+                    self.status(f"接続しました: {target}")
+                elif command == "RECONNECT":
+                    return 1
+                elif command == "NOTICE":
+                    log(self.tag, text)
+                elif command == "PRIVMSG":
+                    self._message(tags, nick, text)
+                elif command == "USERNOTICE":
+                    self._usernotice(tags, text)
+        return 0
+
+    def _message(self, tags, nick, text):
+        action = re.fullmatch(r"\x01ACTION (.*)\x01", text, re.S)  # /me
+        if action:
+            text = action[1]
+        if not text.startswith("!"):
+            self.comment(tags.get("display-name") or nick,
+                         twitch_parts(text, tags.get("emotes", "")), nick)
+
+    def _usernotice(self, tags, text):
+        login = tags.get("login", "")
+        name = tags.get("display-name") or login
+        kind = tags.get("msg-id")
+        get = lambda key: tags.get(f"msg-param-{key}", "")
+        if kind == "sub":
+            self.notify(name, f"{name}さんがサブスクしました")
+        elif kind == "resub":
+            self.notify(name, f"{name}さんがサブスク{get('cumulative-months')}か月目です")
+        elif kind == "submysterygift":
+            self.notify(name, f"{name}さんがサブスクを{get('mass-gift-count')}個贈りました", gift=True)
+        elif kind == "subgift" and not get("community-gift-id"):  # まとめ贈りの内訳は読まない
+            self.notify(name, f"{name}さんが{get('recipient-display-name')}さんにサブスクを贈りました",
+                        gift=True)
+        elif kind == "raid":
+            self.notify(name, f"{name}さんが{get('viewerCount')}人でレイドしました")
+        if text:
+            self.comment(name, twitch_parts(text, tags.get("emotes", "")), login)
+
+
+# ─── 起動から停止までのひとまとまり ───────────────────────────────────────────
+
+class Session:
+    """停止の合図を起動ごとに持つので、再読み込みしても前回のスレッドは復活しない。"""
+
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.queue = queue.Queue()
+        self.engine = Engine(self.stop_event)
+        self.workers = [Speaker(self), YouTube(self), Twitch(self)]
+
+    def start(self):
+        for w in self.workers:
+            w.start()
+
+    def say(self, text):
+        if not text or self.stop_event.is_set():
+            return
+        while self.queue.qsize() >= cfg["queue_limit"]:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        self.queue.put(text)
+
+    def close(self):
+        self.stop_event.set()
+        self.engine.shutdown()
+        deadline = time.monotonic() + 2
+        for w in self.workers:
+            w.join(max(0, deadline - time.monotonic()))
+
+
+# ─── OBS から呼ばれる関数 ─────────────────────────────────────────────────────
 
 def script_description():
-    return (
-        "YouTube Live / Twitch のコメントを VOICEVOX で読み上げます。\n\n"
-        "VOICEVOX エンジンはスクリプト起動時に自動起動・終了時に自動終了します。\n\n"
-        "【音声デバイス】VB-Audio に流す場合は「CABLE Input」と入力。\n"
-        "              NVIDIA Broadcast 使用時は「NVIDIA Broadcast」等で部分一致検索。\n"
-        "【YouTube】チャンネル URL を設定するだけで配信開始を自動検出。\n"
-        "【Twitch】OAuth: https://twitchapps.com/tmi/ で取得。\n\n"
-        "pip install websocket-client requests sounddevice numpy"
-    )
+    text = ("YouTube Live / Twitch のコメントを VOICEVOX で読み上げます。\n"
+            "VOICEVOX エンジンは自動で起動・終了します。")
+    if MISSING:
+        text += ("\n\n【動作に必要なライブラリがありません】\n"
+                 f"python -m pip install {' '.join(MISSING)}")
+    return text
+
+
+_ACCESS = {  # 種類 → OBS の型名
+    "text": "string", "multiline": "string", "device": "string",
+    "bool": "bool", "int": "int", "speaker": "int", "float": "double",
+}
 
 
 def script_defaults(settings):
-    obs.obs_data_set_default_string(settings, "voicevox_url",      cfg["voicevox_url"])
-    obs.obs_data_set_default_string(settings, "voicevox_engine",   cfg["voicevox_engine"])
-    obs.obs_data_set_default_int   (settings, "speaker_id",        cfg["speaker_id"])
-    obs.obs_data_set_default_int   (settings, "max_text_len",      cfg["max_text_len"])
-    obs.obs_data_set_default_bool  (settings, "read_username",     cfg["read_username"])
-    obs.obs_data_set_default_string(settings, "audio_device",      cfg["audio_device"])
-    obs.obs_data_set_default_double(settings, "volume_scale",      cfg["volume_scale"])
-    obs.obs_data_set_default_double(settings, "speed_scale",       cfg["speed_scale"])
-    obs.obs_data_set_default_double(settings, "pitch_scale",       cfg["pitch_scale"])
-    obs.obs_data_set_default_double(settings, "intonation_scale",  cfg["intonation_scale"])
-    obs.obs_data_set_default_double(settings, "pre_phoneme_len",   cfg["pre_phoneme_len"])
-    obs.obs_data_set_default_double(settings, "post_phoneme_len",  cfg["post_phoneme_len"])
-    obs.obs_data_set_default_string(settings, "block_users",       cfg["block_users"])
-    obs.obs_data_set_default_bool  (settings, "comment_len_limit_enabled", cfg["comment_len_limit_enabled"])
-    obs.obs_data_set_default_int   (settings, "comment_len_limit",  cfg["comment_len_limit"])
-    obs.obs_data_set_default_bool  (settings, "name_len_limit_enabled",    cfg["name_len_limit_enabled"])
-    obs.obs_data_set_default_int   (settings, "name_len_limit",     cfg["name_len_limit"])
-    obs.obs_data_set_default_bool  (settings, "exclude_emoji",      cfg["exclude_emoji"])
-    obs.obs_data_set_default_bool  (settings, "exclude_yt_stamp",   cfg["exclude_yt_stamp"])
-    obs.obs_data_set_default_bool  (settings, "exclude_gift",       cfg["exclude_gift"])
-    obs.obs_data_set_default_bool  (settings, "emoji_image_limit_enabled", cfg["emoji_image_limit_enabled"])
-    obs.obs_data_set_default_int   (settings, "emoji_image_limit",  cfg["emoji_image_limit"])
-    obs.obs_data_set_default_bool  (settings, "read_system_message",cfg["read_system_message"])
-    obs.obs_data_set_default_string(settings, "block_comments",     cfg["block_comments"])
-    obs.obs_data_set_default_string(settings, "read_format",        cfg["read_format"])
-    obs.obs_data_set_default_string(settings, "notify_read_format", cfg["notify_read_format"])
-    obs.obs_data_set_default_bool  (settings, "yt_enabled",        cfg["yt_enabled"])
-    obs.obs_data_set_default_string(settings, "yt_channel_url",    "")
-    obs.obs_data_set_default_bool  (settings, "tw_enabled",        cfg["tw_enabled"])
-    obs.obs_data_set_default_string(settings, "tw_channel",        "")
-    obs.obs_data_set_default_string(settings, "tw_nick",           "")
-    obs.obs_data_set_default_string(settings, "tw_oauth",          "")
+    for s in ALL_SETTINGS:
+        getattr(obs, f"obs_data_set_default_{_ACCESS[s.kind]}")(settings, s.key, s.default)
+
+
+def script_update(settings):
+    global cfg
+    cfg = {s.key: getattr(obs, f"obs_data_get_{_ACCESS[s.kind]}")(settings, s.key)
+           for s in ALL_SETTINGS}
+
+
+def _fill_speakers(prop):
+    obs.obs_property_list_clear(prop)
+    for speaker_id, label in speakers or FALLBACK_SPEAKERS:
+        obs.obs_property_list_add_int(prop, label, speaker_id)
+
+
+def _output_devices():
+    if "sounddevice" in MISSING:
+        return []
+    try:
+        api = sd.default.hostapi
+        return list(dict.fromkeys(
+            d["name"] for d in sd.query_devices()
+            if d["hostapi"] == api and d["max_output_channels"] > 0))
+    except Exception as e:
+        log("設定", f"音声デバイスを取得できません: {e}")
+        return []
+
+
+def _add_property(props, s):
+    if s.kind == "bool":
+        obs.obs_properties_add_bool(props, s.key, s.label)
+    elif s.kind == "int":
+        obs.obs_properties_add_int(props, s.key, s.label, *s.range)
+    elif s.kind == "float":
+        obs.obs_properties_add_float_slider(props, s.key, s.label, *s.range)
+    elif s.kind == "speaker":
+        _fill_speakers(obs.obs_properties_add_list(
+            props, s.key, s.label, obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT))
+        obs.obs_properties_add_button(props, "refresh_speakers", "スピーカー一覧を更新", on_refresh)
+    elif s.kind == "device":
+        prop = obs.obs_properties_add_list(
+            props, s.key, s.label, obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+        for name in _output_devices():
+            obs.obs_property_list_add_string(prop, name, name)
+    else:
+        obs.obs_properties_add_text(
+            props, s.key, s.label,
+            obs.OBS_TEXT_MULTILINE if s.kind == "multiline" else obs.OBS_TEXT_DEFAULT)
 
 
 def script_properties():
     props = obs.obs_properties_create()
-
-    obs.obs_properties_add_text  (props, "voicevox_url",     "VOICEVOX URL",              obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text  (props, "voicevox_engine",  "VOICEVOX エンジン exe パス", obs.OBS_TEXT_DEFAULT)
-
-    # スピーカーをリスト選択（主要キャラ + スタイル）
-    sp = obs.obs_properties_add_list(
-        props, "speaker_id", "スピーカー（キャラ／スタイル）",
-        obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT,
-    )
-    _speakers = [
-        # ずんだもん
-        ( 3, "ずんだもん　ノーマル"),
-        ( 1, "ずんだもん　あまあま"),
-        ( 7, "ずんだもん　ツンツン"),
-        ( 5, "ずんだもん　セクシー"),
-        (22, "ずんだもん　ささやき"),
-        (38, "ずんだもん　ヒソヒソ"),
-        (75, "ずんだもん　ヘロヘロ"),
-        (76, "ずんだもん　なみだめ"),
-        # 四国めたん
-        ( 2, "四国めたん　ノーマル"),
-        ( 0, "四国めたん　あまあま"),
-        ( 6, "四国めたん　ツンツン"),
-        ( 4, "四国めたん　セクシー"),
-        (36, "四国めたん　ささやき"),
-        (37, "四国めたん　ヒソヒソ"),
-        # 春日部つむぎ
-        ( 8, "春日部つむぎ　ノーマル"),
-        # 雨晴はう
-        (10, "雨晴はう　ノーマル"),
-        # 波音リツ
-        ( 9, "波音リツ　ノーマル"),
-        (65, "波音リツ　クイーン"),
-        # 玄野武宏
-        (11, "玄野武宏　ノーマル"),
-        (39, "玄野武宏　喜び"),
-        (40, "玄野武宏　ツンギレ"),
-        (41, "玄野武宏　悲しみ"),
-        # 白上虎太郎
-        (12, "白上虎太郎　ふつう"),
-        (32, "白上虎太郎　わーい"),
-        (33, "白上虎太郎　びくびく"),
-        (34, "白上虎太郎　おこ"),
-        (35, "白上虎太郎　びえーん"),
-        # 青山龍星
-        (13, "青山龍星　ノーマル"),
-        (81, "青山龍星　熱血"),
-        (82, "青山龍星　不機嫌"),
-        (83, "青山龍星　喜び"),
-        (84, "青山龍星　しっとり"),
-        (85, "青山龍星　かなしみ"),
-        (86, "青山龍星　囁き"),
-        # 冥鳴ひまり
-        (14, "冥鳴ひまり　ノーマル"),
-        # 九州そら
-        (16, "九州そら　ノーマル"),
-        (15, "九州そら　あまあま"),
-        (17, "九州そら　ツンツン"),
-        (18, "九州そら　セクシー"),
-        (19, "九州そら　ささやき"),
-    ]
-    for sid, label in _speakers:
-        obs.obs_property_list_add_int(sp, label, sid)
-
-    obs.obs_properties_add_bool  (props, "read_username",    "ユーザー名を読み上げる")
-    obs.obs_properties_add_text  (props, "audio_device",     "音声出力デバイス名（部分一致）",  obs.OBS_TEXT_DEFAULT)
-
-    obs.obs_properties_add_float_slider(props, "volume_scale",    "ボリューム",        0.0,  2.0,  0.05)
-    obs.obs_properties_add_float_slider(props, "speed_scale",     "読み上げ速度",      0.5,  2.0,  0.05)
-    obs.obs_properties_add_float_slider(props, "pitch_scale",     "ピッチ",           -0.15, 0.15, 0.01)
-    obs.obs_properties_add_float_slider(props, "intonation_scale","イントネーション",   0.0,  2.0,  0.05)
-    obs.obs_properties_add_float_slider(props, "pre_phoneme_len", "息継ぎ（前）",      0.0,  1.5,  0.05)
-    obs.obs_properties_add_float_slider(props, "post_phoneme_len","息継ぎ（後）",      0.0,  1.5,  0.05)
-
-    # ── フィルタ設定 ──────────────────────────────────────────────────────────
-    obs.obs_properties_add_bool  (props, "comment_len_limit_enabled", "コメント読み上げ文字数制限")
-    obs.obs_properties_add_int   (props, "comment_len_limit",    "　コメント最大文字数",      1, 500, 1)
-    obs.obs_properties_add_bool  (props, "name_len_limit_enabled",    "名前読み上げ文字数制限")
-    obs.obs_properties_add_int   (props, "name_len_limit",       "　名前最大文字数",          1, 100, 1)
-
-    obs.obs_properties_add_bool  (props, "exclude_emoji",        "絵文字を除外する")
-    obs.obs_properties_add_bool  (props, "exclude_yt_stamp",     "カスタムスタンプを読み上げない（YouTube）")
-    obs.obs_properties_add_bool  (props, "exclude_gift",         "ギフト画像を読み上げない")
-    obs.obs_properties_add_bool  (props, "emoji_image_limit_enabled", "絵文字/画像数制限")
-    obs.obs_properties_add_int   (props, "emoji_image_limit",    "　絵文字/画像 上限数",       0, 50, 1)
-    obs.obs_properties_add_bool  (props, "read_system_message",  "システムメッセージの読み上げ")
-
-    obs.obs_properties_add_text  (props, "block_users",
-                                   "読み上げ除外ユーザー（カンマ区切り）",
-                                   obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text  (props, "block_comments",
-                                   "読み上げ除外（フレーズ・行区切り）",
-                                   obs.OBS_TEXT_MULTILINE)
-
-    # ── 読み上げフォーマット ──────────────────────────────────────────────────
-    obs.obs_properties_add_text  (props, "read_format",
-                                   "読み上げフォーマット  {name} {comment} が使えます",
-                                   obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text  (props, "notify_read_format",
-                                   "通知メッセージ読み上げフォーマット  {comment} が使えます",
-                                   obs.OBS_TEXT_DEFAULT)
-
-    # ── YouTube ───────────────────────────────────────────────────────────────
-    obs.obs_properties_add_bool  (props, "yt_enabled",       "YouTube 有効")
-    obs.obs_properties_add_text  (props, "yt_channel_url",   "YouTube チャンネル URL",     obs.OBS_TEXT_DEFAULT)
-
-    # ── Twitch ────────────────────────────────────────────────────────────────
-    obs.obs_properties_add_bool  (props, "tw_enabled",       "Twitch 有効")
-    obs.obs_properties_add_text  (props, "tw_channel",       "Twitch チャンネル名",         obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text  (props, "tw_nick",          "Twitch ユーザー名",           obs.OBS_TEXT_DEFAULT)
-    obs.obs_properties_add_text  (props, "tw_oauth",         "Twitch OAuth トークン",       obs.OBS_TEXT_PASSWORD)
-
+    for i, (title, group) in enumerate(SETTINGS):
+        inner = obs.obs_properties_create()
+        for s in group:
+            _add_property(inner, s)
+        obs.obs_properties_add_group(props, f"group_{i}", title, obs.OBS_GROUP_NORMAL, inner)
+    obs.obs_properties_add_button(props, "test", "テスト読み上げ", on_test)
     return props
 
 
-def script_update(settings):
-    cfg["voicevox_url"]    = obs.obs_data_get_string(settings, "voicevox_url")
-    cfg["voicevox_engine"] = obs.obs_data_get_string(settings, "voicevox_engine")
-    cfg["speaker_id"]      = obs.obs_data_get_int   (settings, "speaker_id")
-    cfg["max_text_len"]    = obs.obs_data_get_int   (settings, "max_text_len")
-    cfg["read_username"]   = obs.obs_data_get_bool  (settings, "read_username")
-    cfg["audio_device"]    = obs.obs_data_get_string(settings, "audio_device")
-    cfg["volume_scale"]    = obs.obs_data_get_double(settings, "volume_scale")
-    cfg["speed_scale"]     = obs.obs_data_get_double(settings, "speed_scale")
-    cfg["pitch_scale"]     = obs.obs_data_get_double(settings, "pitch_scale")
-    cfg["intonation_scale"]= obs.obs_data_get_double(settings, "intonation_scale")
-    cfg["pre_phoneme_len"] = obs.obs_data_get_double(settings, "pre_phoneme_len")
-    cfg["post_phoneme_len"]= obs.obs_data_get_double(settings, "post_phoneme_len")
-    cfg["block_users"]     = obs.obs_data_get_string(settings, "block_users")
+def on_refresh(props, _prop):
+    global speakers
+    try:
+        speakers = fetch_speakers(Engine.url())
+    except Exception as e:
+        log("設定", f"話者一覧を取得できません: {e}")
+        return False
+    _fill_speakers(obs.obs_properties_get(props, "speaker_id"))
+    return True
 
-    # 文字数制限
-    cfg["comment_len_limit_enabled"] = obs.obs_data_get_bool(settings, "comment_len_limit_enabled")
-    cfg["comment_len_limit"]         = obs.obs_data_get_int (settings, "comment_len_limit")
-    cfg["name_len_limit_enabled"]    = obs.obs_data_get_bool(settings, "name_len_limit_enabled")
-    cfg["name_len_limit"]            = obs.obs_data_get_int (settings, "name_len_limit")
 
-    # フィルタオプション
-    cfg["exclude_emoji"]             = obs.obs_data_get_bool  (settings, "exclude_emoji")
-    cfg["exclude_yt_stamp"]          = obs.obs_data_get_bool  (settings, "exclude_yt_stamp")
-    cfg["exclude_gift"]              = obs.obs_data_get_bool  (settings, "exclude_gift")
-    cfg["emoji_image_limit_enabled"] = obs.obs_data_get_bool  (settings, "emoji_image_limit_enabled")
-    cfg["emoji_image_limit"]         = obs.obs_data_get_int   (settings, "emoji_image_limit")
-    cfg["read_system_message"]       = obs.obs_data_get_bool  (settings, "read_system_message")
-
-    # 読み上げフォーマット
-    cfg["block_comments"]            = obs.obs_data_get_string(settings, "block_comments")
-    cfg["read_format"]               = obs.obs_data_get_string(settings, "read_format") or "{name}。{comment}"
-    cfg["notify_read_format"]        = obs.obs_data_get_string(settings, "notify_read_format") or "{comment}"
-
-    cfg["yt_enabled"]      = obs.obs_data_get_bool  (settings, "yt_enabled")
-    cfg["yt_channel_url"]  = obs.obs_data_get_string(settings, "yt_channel_url")
-    cfg["tw_enabled"]      = obs.obs_data_get_bool  (settings, "tw_enabled")
-    cfg["tw_channel"]      = obs.obs_data_get_string(settings, "tw_channel")
-    cfg["tw_nick"]         = obs.obs_data_get_string(settings, "tw_nick")
-    cfg["tw_oauth"]        = obs.obs_data_get_string(settings, "tw_oauth")
+def on_test(_props, _prop):
+    if session:
+        session.say(build_comment(cfg, "テスト", [("text", "コメントの読み上げテストです")]))
+    return False
 
 
 def script_load(settings):
-    global running, yt_thread, tw_thread, tts_thread
-
+    global session
     script_update(settings)
-
-    threading.Thread(target=start_voicevox, daemon=True).start()
-
-    running = True
-
-    tts_thread = threading.Thread(target=tts_worker, daemon=True)
-    tts_thread.start()
-
-    if cfg["yt_enabled"]:
-        yt_thread = threading.Thread(target=yt_worker, daemon=True)
-        yt_thread.start()
-
-    if cfg["tw_enabled"]:
-        tw_thread = threading.Thread(target=tw_worker, daemon=True)
-        tw_thread.start()
-
-    print("[CommentReader] 起動しました")
-    print(f"[CommentReader] 音声出力デバイス: {cfg['audio_device']}")
+    if MISSING:
+        log("起動", f"ライブラリがありません: python -m pip install {' '.join(MISSING)}")
+        return
+    session = Session()
+    session.start()
 
 
 def script_unload():
-    global running
-    running = False
-    stop_voicevox()
-    print("[CommentReader] 停止しました")
+    global session
+    if session:
+        session.close()
+        session = None
